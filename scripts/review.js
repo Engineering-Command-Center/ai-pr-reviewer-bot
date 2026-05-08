@@ -1,65 +1,18 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { Octokit } from '@octokit/rest';
 
 const BOT_MARKER = '<!-- ai-pr-reviewer-bot -->';
 const MAX_FILES = 40;
 const MAX_PATCH_CHARS = 12000;
 const MAX_COMMENTS = 20;
 const DEFAULT_MAX_PR_CHANGED_LINES = 1200;
+const DEFAULT_MODEL = 'claude-sonnet-4-20250514';
 
-function getPositiveIntEnv(name, defaultValue) {
-  const raw = process.env[name];
-  const parsed = Number(raw);
-  if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
+function getPositiveInt(value, defaultValue) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
     return defaultValue;
   }
   return Math.floor(parsed);
-}
-
-const MAX_PR_CHANGED_LINES = getPositiveIntEnv('MAX_PR_CHANGED_LINES', DEFAULT_MAX_PR_CHANGED_LINES);
-
-const anthropic = new Anthropic({
-  apiKey: process.env.ANTHROPIC_API_KEY,
-});
-
-const octokit = new Octokit({
-  auth: process.env.GITHUB_TOKEN,
-});
-
-const repoSlug = process.env.GITHUB_REPOSITORY || '';
-const pullNumber = Number(process.env.PR_NUMBER);
-const [owner, repo] = repoSlug.split('/');
-
-function requireEnv() {
-  const missing = [];
-  if (!process.env.ANTHROPIC_API_KEY) missing.push('ANTHROPIC_API_KEY');
-  if (!process.env.GITHUB_TOKEN) missing.push('GITHUB_TOKEN');
-  if (!repoSlug.includes('/')) missing.push('GITHUB_REPOSITORY');
-  if (!pullNumber || Number.isNaN(pullNumber)) missing.push('PR_NUMBER');
-  if (missing.length > 0) {
-    throw new Error(`Missing/invalid environment variables: ${missing.join(', ')}`);
-  }
-}
-
-async function getPullRequest() {
-  const response = await octokit.pulls.get({
-    owner,
-    repo,
-    pull_number: pullNumber,
-  });
-
-  return response.data;
-}
-
-async function getPullRequestFiles() {
-  const files = await octokit.paginate(octokit.pulls.listFiles, {
-    owner,
-    repo,
-    pull_number: pullNumber,
-    per_page: 100,
-  });
-
-  return files;
 }
 
 function parsePatchLines(patch) {
@@ -156,7 +109,7 @@ function extractJson(text) {
   throw new Error('Model did not return JSON payload');
 }
 
-async function reviewFiles(files) {
+async function reviewFiles({ anthropic, files, model, logger }) {
   if (files.length === 0) {
     return { findings: [] };
   }
@@ -169,7 +122,7 @@ async function reviewFiles(files) {
     const prompt = buildPrompt(batch);
     try {
       const response = await anthropic.messages.create({
-        model: 'claude-sonnet-4-20250514',
+        model,
         max_tokens: 4000,
         temperature: 0.1,
         messages: [{ role: 'user', content: prompt }],
@@ -186,10 +139,10 @@ async function reviewFiles(files) {
       }
 
       allFindings.push(...parsed.findings);
-      console.log(`Reviewed batch ${index + 1}/${batches.length}: ${batch[0].filename}`);
-    } catch (err) {
-      batchErrors.push({ batch: index + 1, file: batch[0].filename, error: err.message });
-      console.warn(`Skipping failed batch ${index + 1}/${batches.length} (${batch[0].filename}): ${err.message}`);
+      logger.info(`Reviewed batch ${index + 1}/${batches.length}: ${batch[0].filename}`);
+    } catch (error) {
+      batchErrors.push({ batch: index + 1, file: batch[0].filename, error: error.message });
+      logger.warn(`Skipping failed batch ${index + 1}/${batches.length} (${batch[0].filename}): ${error.message}`);
     }
   }
 
@@ -201,29 +154,29 @@ function validateFindings(findings, fileMap) {
   const valid = [];
   const dropped = [];
 
-  for (const f of findings) {
-    const path = typeof f.path === 'string' ? f.path.trim() : '';
-    const line = Number(f.line);
-    const severity = String(f.severity || '').toLowerCase();
-    const title = String(f.title || '').trim();
-    const comment = String(f.comment || '').trim();
-    const suggestedFix = String(f.suggested_fix || '').trim();
+  for (const finding of findings) {
+    const path = typeof finding.path === 'string' ? finding.path.trim() : '';
+    const line = Number(finding.line);
+    const severity = String(finding.severity || '').toLowerCase();
+    const title = String(finding.title || '').trim();
+    const comment = String(finding.comment || '').trim();
+    const suggestedFix = String(finding.suggested_fix || '').trim();
     const fileMeta = fileMap.get(path);
 
     if (!fileMeta) {
-      dropped.push({ reason: 'unknown_path', finding: f });
+      dropped.push({ reason: 'unknown_path', finding });
       continue;
     }
     if (!Number.isInteger(line) || line < 1 || !fileMeta.validLines.has(line)) {
-      dropped.push({ reason: 'invalid_line', finding: f });
+      dropped.push({ reason: 'invalid_line', finding });
       continue;
     }
     if (!['low', 'medium', 'high'].includes(severity)) {
-      dropped.push({ reason: 'invalid_severity', finding: f });
+      dropped.push({ reason: 'invalid_severity', finding });
       continue;
     }
     if (!title || !comment) {
-      dropped.push({ reason: 'missing_text', finding: f });
+      dropped.push({ reason: 'missing_text', finding });
       continue;
     }
 
@@ -237,17 +190,17 @@ function validateFindings(findings, fileMap) {
   return { valid, dropped };
 }
 
-async function postLineLevelReview(pr, findings) {
+async function postLineLevelReview({ octokit, owner, repo, pullNumber, pr, findings }) {
   if (findings.length === 0) return;
 
-  const comments = findings.slice(0, MAX_COMMENTS).map((f) => ({
-    path: f.path,
-    line: f.line,
+  const comments = findings.slice(0, MAX_COMMENTS).map((finding) => ({
+    path: finding.path,
+    line: finding.line,
     side: 'RIGHT',
     body: [
-      `**${f.severity.toUpperCase()}** - ${f.title}`,
-      f.comment,
-      f.suggestedFix ? `Suggested fix: ${f.suggestedFix}` : null,
+      `**${finding.severity.toUpperCase()}** - ${finding.title}`,
+      finding.comment,
+      finding.suggestedFix ? `Suggested fix: ${finding.suggestedFix}` : null,
     ].filter(Boolean).join('\n\n'),
   }));
 
@@ -273,7 +226,7 @@ function buildSummaryBody({ reviewedCount, validCount, droppedCount, note }) {
   ].filter(Boolean).join('\n');
 }
 
-async function upsertSummaryComment(body) {
+async function upsertSummaryComment({ octokit, owner, repo, pullNumber, body }) {
   const comments = await octokit.paginate(octokit.issues.listComments, {
     owner,
     repo,
@@ -281,7 +234,7 @@ async function upsertSummaryComment(body) {
     per_page: 100,
   });
 
-  const existing = comments.find((c) => typeof c.body === 'string' && c.body.includes(BOT_MARKER));
+  const existing = comments.find((comment) => typeof comment.body === 'string' && comment.body.includes(BOT_MARKER));
 
   if (existing) {
     await octokit.issues.updateComment({ owner, repo, comment_id: existing.id, body });
@@ -296,79 +249,112 @@ async function upsertSummaryComment(body) {
   });
 }
 
-async function main() {
-  requireEnv();
+export async function reviewPullRequest({
+  octokit,
+  owner,
+  repo,
+  pullNumber,
+  anthropicApiKey = process.env.ANTHROPIC_API_KEY,
+  maxPrChangedLines = process.env.MAX_PR_CHANGED_LINES,
+  model = process.env.ANTHROPIC_MODEL || DEFAULT_MODEL,
+  logger = console,
+}) {
+  if (!octokit) throw new Error('octokit is required');
+  if (!owner) throw new Error('owner is required');
+  if (!repo) throw new Error('repo is required');
+  if (!Number.isInteger(pullNumber) || pullNumber < 1) throw new Error('pullNumber must be a positive integer');
+  if (!anthropicApiKey) throw new Error('ANTHROPIC_API_KEY is required');
 
-  console.log('Fetching pull request metadata...');
-  const pr = await getPullRequest();
+  const anthropic = new Anthropic({ apiKey: anthropicApiKey });
+  const changedLineLimit = getPositiveInt(maxPrChangedLines, DEFAULT_MAX_PR_CHANGED_LINES);
+
+  logger.info(`Fetching pull request metadata for ${owner}/${repo}#${pullNumber}...`);
+  const prResponse = await octokit.pulls.get({
+    owner,
+    repo,
+    pull_number: pullNumber,
+  });
+  const pr = prResponse.data;
 
   const totalChangedLines = Number(pr.additions || 0) + Number(pr.deletions || 0);
-  if (totalChangedLines > MAX_PR_CHANGED_LINES) {
-    await upsertSummaryComment(buildSummaryBody({
-      reviewedCount: 0,
-      validCount: 0,
-      droppedCount: 0,
-      note: `Skipped: PR is too large (${totalChangedLines} changed lines > threshold ${MAX_PR_CHANGED_LINES}).`,
-    }));
-    console.log(`Skipping review: changed lines ${totalChangedLines} exceed threshold ${MAX_PR_CHANGED_LINES}.`);
-    return;
-  }
-
-  console.log('Fetching changed files...');
-  const allFiles = await getPullRequestFiles();
-  const reviewFilesInput = allFiles.filter(isReviewableFile).slice(0, MAX_FILES);
-  const fileMap = new Map(
-    reviewFilesInput.map((f) => [f.filename, { validLines: parsePatchLines(f.patch) }]),
-  );
-
-  if (reviewFilesInput.length === 0) {
-    await upsertSummaryComment(buildSummaryBody({
-      reviewedCount: 0,
-      validCount: 0,
-      droppedCount: 0,
-      note: 'No reviewable changed files in this PR.',
-    }));
-    console.log('No reviewable files. Summary updated.');
-    return;
-  }
-
-  console.log(`Generating AI review for ${reviewFilesInput.length} file(s)...`);
-  const aiResult = await reviewFiles(reviewFilesInput);
-  const { valid, dropped } = validateFindings(aiResult.findings, fileMap);
-
-  console.log(`Posting ${Math.min(valid.length, MAX_COMMENTS)} inline advisory comment(s)...`);
-  await postLineLevelReview(pr, valid);
-
-  await upsertSummaryComment(buildSummaryBody({
-    reviewedCount: reviewFilesInput.length,
-    validCount: Math.min(valid.length, MAX_COMMENTS),
-    droppedCount: dropped.length,
-    note: [
-      valid.length > MAX_COMMENTS ? `Limited to ${MAX_COMMENTS} inline comments to reduce noise.` : null,
-      aiResult.batchErrors && aiResult.batchErrors.length > 0
-        ? `Skipped ${aiResult.batchErrors.length} failed batch(es).`
-        : null,
-    ].filter(Boolean).join(' ') || null,
-  }));
-
-  console.log('Done.');
-}
-
-main().catch(async (err) => {
-  console.error(err);
-
-  try {
-    if (owner && repo && pullNumber) {
-      await upsertSummaryComment(buildSummaryBody({
+  if (totalChangedLines > changedLineLimit) {
+    await upsertSummaryComment({
+      octokit,
+      owner,
+      repo,
+      pullNumber,
+      body: buildSummaryBody({
         reviewedCount: 0,
         validCount: 0,
         droppedCount: 0,
-        note: `Review bot failed: ${err.message}`,
-      }));
-    }
-  } catch (commentErr) {
-    console.error('Failed to post failure summary comment:', commentErr);
+        note: `Skipped: PR is too large (${totalChangedLines} changed lines > threshold ${changedLineLimit}).`,
+      }),
+    });
+    logger.info(`Skipping review: changed lines ${totalChangedLines} exceed threshold ${changedLineLimit}.`);
+    return { skipped: true, reason: 'pr_too_large', totalChangedLines, threshold: changedLineLimit };
   }
 
-  process.exit(1);
-});
+  logger.info('Fetching changed files...');
+  const allFiles = await octokit.paginate(octokit.pulls.listFiles, {
+    owner,
+    repo,
+    pull_number: pullNumber,
+    per_page: 100,
+  });
+
+  const reviewFilesInput = allFiles.filter(isReviewableFile).slice(0, MAX_FILES);
+  const fileMap = new Map(
+    reviewFilesInput.map((file) => [file.filename, { validLines: parsePatchLines(file.patch) }]),
+  );
+
+  if (reviewFilesInput.length === 0) {
+    await upsertSummaryComment({
+      octokit,
+      owner,
+      repo,
+      pullNumber,
+      body: buildSummaryBody({
+        reviewedCount: 0,
+        validCount: 0,
+        droppedCount: 0,
+        note: 'No reviewable changed files in this PR.',
+      }),
+    });
+    logger.info('No reviewable files. Summary updated.');
+    return { skipped: true, reason: 'no_reviewable_files' };
+  }
+
+  logger.info(`Generating AI review for ${reviewFilesInput.length} file(s)...`);
+  const aiResult = await reviewFiles({ anthropic, files: reviewFilesInput, model, logger });
+  const { valid, dropped } = validateFindings(aiResult.findings, fileMap);
+
+  logger.info(`Posting ${Math.min(valid.length, MAX_COMMENTS)} inline advisory comment(s)...`);
+  await postLineLevelReview({ octokit, owner, repo, pullNumber, pr, findings: valid });
+
+  await upsertSummaryComment({
+    octokit,
+    owner,
+    repo,
+    pullNumber,
+    body: buildSummaryBody({
+      reviewedCount: reviewFilesInput.length,
+      validCount: Math.min(valid.length, MAX_COMMENTS),
+      droppedCount: dropped.length,
+      note: [
+        valid.length > MAX_COMMENTS ? `Limited to ${MAX_COMMENTS} inline comments to reduce noise.` : null,
+        aiResult.batchErrors && aiResult.batchErrors.length > 0
+          ? `Skipped ${aiResult.batchErrors.length} failed batch(es).`
+          : null,
+      ].filter(Boolean).join(' ') || null,
+    }),
+  });
+
+  logger.info('Done.');
+  return {
+    skipped: false,
+    reviewedCount: reviewFilesInput.length,
+    inlineCommentsPosted: Math.min(valid.length, MAX_COMMENTS),
+    droppedCount: dropped.length,
+    batchErrorCount: aiResult.batchErrors?.length || 0,
+  };
+}

@@ -1,59 +1,124 @@
 # AI PR Reviewer Bot
 
-## Features
-- Runs automatically on internal pull requests
-- Posts line-level advisory comments directly on changed lines
-- Uses Anthropic Claude for review generation
-- Adds/updates one summary comment to avoid PR spam
-- GitHub Actions based
+This repo now runs as a GitHub App webhook service instead of a per-repo GitHub Action. You deploy it once, install the GitHub App on the organization, and it reviews internal pull requests across all selected repositories.
 
-## Current Model
-- Claude Sonnet 4 (Anthropic)
+## What It Does
+- Receives `pull_request` webhooks from a GitHub App
+- Reviews internal PRs on `opened`, `synchronize`, and `reopened`
+- Uses Anthropic Claude to generate advisory review findings
+- Posts inline review comments on changed lines only
+- Adds or updates one summary comment per PR
+- Skips fork PRs, generated files, lockfiles, and oversized PRs
 
-## Setup
+## Runtime
+- Node.js 20+
+- Express webhook server
+- GitHub App installation authentication
+- Claude Sonnet 4 by default
 
-### 1. Add GitHub Secrets
-- ANTHROPIC_API_KEY
-- BOT_GITHUB_TOKEN
+## Required Environment Variables
+- `GITHUB_APP_ID`
+- `GITHUB_PRIVATE_KEY`
+- `GITHUB_WEBHOOK_SECRET`
+- `ANTHROPIC_API_KEY`
 
-### 1.1 Optional GitHub Repository Variable
-- AI_REVIEW_MAX_PR_CHANGED_LINES (example: 1200)
-	- If PR changed lines (additions + deletions) exceed this value, bot skips review.
-	- If not set, default threshold is 1200.
+## Optional Environment Variables
+- `PORT`
+	- Default: `8080`
+- `MAX_PR_CHANGED_LINES`
+	- Default: `1200`
+- `ANTHROPIC_MODEL`
+	- Default: `claude-sonnet-4-20250514`
 
-### 2. Install dependencies
+## Local Run
+1. Install dependencies.
+
+```bash
 npm install
+```
 
-### 3. Push code
-git add .
-git commit -m "Add AI PR reviewer"
-git push
+2. Export the required environment variables.
 
-### 4. Create PR
-The bot will automatically review PRs.
+```bash
+export GITHUB_APP_ID="123456"
+export GITHUB_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+export GITHUB_WEBHOOK_SECRET="replace-me"
+export ANTHROPIC_API_KEY="replace-me"
+```
 
-## Behavior
-- Trigger: `pull_request` on `opened`, `synchronize`, `reopened`
-- Scope: Internal PRs only (fork PRs are skipped)
-- Output: Inline advisory comments (`COMMENT` review event)
-- Non-blocking: No merge blocking or required status logic
+3. Start the webhook server.
 
-## Notes
+```bash
+npm start
+```
+
+4. Health check locally.
+
+```bash
+curl http://localhost:8080/healthz
+```
+
+## Webhook Endpoint
+- `POST /webhook`
+- `GET /healthz`
+
+## Cloud Run Deployment
+1. Authenticate with GCP.
+
+```bash
+gcloud auth login
+gcloud config set project YOUR_GCP_PROJECT_ID
+```
+
+2. Deploy from source.
+
+```bash
+gcloud run deploy ai-pr-reviewer \
+	--source . \
+	--region us-central1 \
+	--allow-unauthenticated \
+	--set-env-vars GITHUB_APP_ID=YOUR_APP_ID,GITHUB_WEBHOOK_SECRET=YOUR_WEBHOOK_SECRET,ANTHROPIC_API_KEY=YOUR_ANTHROPIC_API_KEY \
+	--set-secrets GITHUB_PRIVATE_KEY=github-app-private-key:latest
+```
+
+3. Copy the generated service URL. Your webhook URL is:
+
+```text
+https://YOUR-CLOUD-RUN-URL/webhook
+```
+
+4. Optional: map a custom domain like `dev-prreview.hikeapp.com` to the Cloud Run service, then use:
+
+```text
+https://dev-prreview.hikeapp.com/webhook
+```
+
+## GitHub App Setup
+1. Create a GitHub App.
+2. Set the webhook URL to your Cloud Run `/webhook` endpoint.
+3. Set the webhook secret to match `GITHUB_WEBHOOK_SECRET`.
+4. Repository permissions:
+	 - Pull requests: Read and write
+	 - Contents: Read-only
+	 - Metadata: Read-only
+	 - Issues: Read and write
+5. Subscribe to the `Pull request` event.
+6. Generate a private key and store it as `GITHUB_PRIVATE_KEY`.
+7. Install the app on the target organization repositories.
+
+## Behavior Notes
 - Findings are validated against changed lines before posting.
-- Prompts are sent in per-file batches to improve reliability on large PRs.
-- Oversized PRs are skipped using a configurable changed-lines threshold.
-- Large PRs are limited to a bounded number of files and inline comments.
-- Generated and lock files are skipped to reduce noise.
+- Reviews are batched per file to reduce malformed model output.
+- Large PRs are skipped using `MAX_PR_CHANGED_LINES`.
+- Inline comments are capped to reduce noise.
+- One summary comment is reused instead of posting duplicates.
 
-## Customization
-You can customize:
-- prompts
-- coding standards
-- architecture rules
-- severity levels
-- noise limits (max files/comments)
+## Architecture Notes
+- The review engine lives in `scripts/review.js`.
+- The webhook server entrypoint is `server.js`.
+- The webhook handler verifies the GitHub signature before processing.
 
-## Recommended Additions
-- SonarQube
-- CodeQL
-- Reviewdog
+## Recommended Production Follow-Ups
+- Move secrets to Secret Manager instead of plain env vars.
+- Add Cloud Logging metrics and alerting for webhook failures.
+- Add a queue if you expect long-running reviews or high PR volume.
