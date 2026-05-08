@@ -1,128 +1,205 @@
 # AI PR Reviewer Bot
 
-This repo now runs as a GitHub App webhook service instead of a per-repo GitHub Action. You deploy it once, install the GitHub App on the organization, and it reviews internal pull requests across all selected repositories.
+AI PR Reviewer Bot is a GitHub App webhook service that reviews pull requests with Google Gemini and posts advisory review comments directly on the PR.
 
-## What It Does
-- Receives `pull_request` webhooks from a GitHub App
-- Reviews internal PRs on `opened`, `synchronize`, and `reopened`
-- Uses Google Gemini to generate advisory review findings
-- Posts inline review comments on changed lines only
-- Adds or updates one summary comment per PR
-- Skips fork PRs, generated files, lockfiles, and oversized PRs
+You deploy it once, install the GitHub App on one or more repositories in your organization, and it starts reviewing internal pull requests without adding workflow files to every repo.
 
-## Runtime
+## What This Tool Does
+
+When a pull request is opened, updated, or reopened, the service:
+
+1. Receives the GitHub `pull_request` webhook.
+2. Verifies the webhook signature.
+3. Authenticates as the GitHub App installation for that repository.
+4. Loads the PR metadata and changed files.
+5. Sends each reviewable file patch to Gemini.
+6. Validates Gemini findings so comments are only posted on changed lines.
+7. Posts inline review comments and one reusable summary comment.
+
+## What It Intentionally Skips
+
+- Fork-based PRs
+- Unsupported webhook actions
+- Removed files
+- Lockfiles and generated dependency files
+- Files under common build output paths like `dist/`, `build/`, and `node_modules/`
+- PRs larger than the configured changed-line threshold
+
+## Tech Stack
+
 - Node.js 20+
-- Express webhook server
-- GitHub App installation authentication
-- Gemini 2.5 Flash by default
+- Express for the webhook server
+- `@octokit/auth-app` for GitHub App authentication
+- `@octokit/rest` for GitHub API calls
+- `@google/genai` for Gemini content generation
+- Dockerfile-based Cloud Run deployment
+- Google Secret Manager for runtime secrets
 
-## Required Environment Variables
+## Project Structure
+
+- `server.js`
+	Handles HTTP requests, verifies webhook signatures, creates the installation-scoped Octokit client, and triggers PR review processing.
+- `scripts/review.js`
+	Implements PR fetching, file filtering, Gemini prompting, finding validation, summary comment upsert, inline review posting, and retry handling for transient GitHub API failures.
+- `cloudbuild.yaml`
+	Supports one-command deployment to Cloud Run using substitutions and Secret Manager-backed runtime variables.
+- `Dockerfile`
+	Defines the production container image used by Cloud Run builds.
+
+## Runtime Behavior
+
+Current behavior in code:
+
+- Reviews `opened`, `synchronize`, and `reopened` pull request actions
+- Uses `gemini-2.5-flash` by default
+- Reviews up to 40 files per PR
+- Sends one file per Gemini request for simpler validation and safer failure handling
+- Caps inline review comments at 20 per PR
+- Reuses a single summary comment instead of posting duplicate status comments
+- Retries transient GitHub API failures such as 5xx responses and socket disconnects
+
+## Environment Variables
+
+### Required
+
 - `GITHUB_APP_ID`
+	GitHub App ID.
 - `GITHUB_PRIVATE_KEY`
+	Private key generated from the GitHub App settings page.
 - `GITHUB_WEBHOOK_SECRET`
+	Shared secret used to validate webhook payload signatures.
 - `GEMINI_API_KEY`
+	Google Gemini API key used for review generation.
 
-On Cloud Run, the recommended setup is:
-- `GITHUB_APP_ID` as a normal environment variable
-- `GITHUB_PRIVATE_KEY` from Secret Manager
-- `GITHUB_WEBHOOK_SECRET` from Secret Manager
-- `GEMINI_API_KEY` from Secret Manager
+### Optional
 
-## Optional Environment Variables
 - `PORT`
-	- Default: `8080`
+	Default: `8080`
 - `MAX_PR_CHANGED_LINES`
-	- Default: `1200`
+	Default: `1200`
 - `GEMINI_MODEL`
-	- Default: `gemini-2.5-flash`
+	Default: `gemini-2.5-flash`
 
-## Local Run
+## Secrets You Need
+
+For production deployment, keep secrets outside the repo and inject them at runtime.
+
+Recommended Secret Manager values:
+
+- `github-app-private-key`
+	Value: the GitHub App private key PEM contents
+- `github-webhook-secret`
+	Value: the same webhook secret configured in the GitHub App
+- `gemini-api-key`
+	Value: your Gemini API key
+
+Recommended non-secret environment variable:
+
+- `GITHUB_APP_ID`
+
+## Local Development
+
 1. Install dependencies.
 
 ```bash
 npm install
 ```
 
-2. Export the required environment variables.
+2. Export environment variables in your local shell. Do not commit real values.
 
 ```bash
-export GITHUB_APP_ID="123456"
-export GITHUB_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
-export GITHUB_WEBHOOK_SECRET="replace-me"
-export GEMINI_API_KEY="replace-me"
+export GITHUB_APP_ID="YOUR_APP_ID"
+export GITHUB_PRIVATE_KEY="$(cat /absolute/path/to/github-app-private-key.pem)"
+export GITHUB_WEBHOOK_SECRET="YOUR_GITHUB_WEBHOOK_SECRET"
+export GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+export GEMINI_MODEL="gemini-2.5-flash"
 ```
 
-3. Start the webhook server.
+3. Start the service.
 
 ```bash
 npm start
 ```
 
-4. Health check locally.
+4. Check health.
 
 ```bash
 curl http://localhost:8080/healthz
 ```
 
-## Webhook Endpoint
-- `POST /webhook`
-- `GET /healthz`
+Available endpoints:
 
-## Cloud Run Deployment
-1. Authenticate with GCP.
+- `GET /healthz`
+- `POST /webhook`
+
+## How To Create The GitHub App
+
+Create a GitHub App from GitHub Developer Settings and configure it like this:
+
+1. Set the webhook URL to your deployed service URL plus `/webhook`.
+2. Set the webhook secret to the same value as `GITHUB_WEBHOOK_SECRET`.
+3. Subscribe to the `Pull request` webhook event.
+4. Grant repository permissions:
+	 - Pull requests: Read and write
+	 - Issues: Read and write
+	 - Contents: Read-only
+	 - Metadata: Read-only
+5. Generate a private key.
+6. Install the app on selected repositories first.
+7. After validation, expand installation to more repositories or the full organization.
+
+## Deploy To Cloud Run
+
+This repo is designed to run well on Cloud Run as a stateless webhook service.
+
+### 1. Set your GCP project
 
 ```bash
 gcloud auth login
 gcloud config set project YOUR_GCP_PROJECT_ID
 ```
 
-2. Create the required secrets in Secret Manager.
+### 2. Create or update required secrets
+
+Create the secret containers if they do not exist yet:
 
 ```bash
 gcloud secrets create github-app-private-key --replication-policy=automatic
-gcloud secrets versions add github-app-private-key --data-file=/path/to/your-private-key.pem
-
-printf '%s' 'YOUR_GITHUB_WEBHOOK_SECRET' | gcloud secrets create github-webhook-secret --data-file=- --replication-policy=automatic
-printf '%s' 'YOUR_GEMINI_API_KEY' | gcloud secrets create gemini-api-key --data-file=- --replication-policy=automatic
+gcloud secrets create github-webhook-secret --replication-policy=automatic
+gcloud secrets create gemini-api-key --replication-policy=automatic
 ```
 
-If the webhook secret or Gemini secret already exists, add a new version instead:
+Add secret values:
 
 ```bash
+gcloud secrets versions add github-app-private-key --data-file=/absolute/path/to/github-app-private-key.pem
 printf '%s' 'YOUR_GITHUB_WEBHOOK_SECRET' | gcloud secrets versions add github-webhook-secret --data-file=-
 printf '%s' 'YOUR_GEMINI_API_KEY' | gcloud secrets versions add gemini-api-key --data-file=-
 ```
 
-3. Deploy from source.
+### 3. Deploy from source
 
 ```bash
 gcloud run deploy ai-pr-reviewer \
 	--source . \
+	--project YOUR_GCP_PROJECT_ID \
 	--region us-central1 \
 	--allow-unauthenticated \
-	--set-env-vars GITHUB_APP_ID=YOUR_APP_ID,MAX_PR_CHANGED_LINES=1200 \
+	--set-env-vars GITHUB_APP_ID=YOUR_APP_ID,MAX_PR_CHANGED_LINES=1200,GEMINI_MODEL=gemini-2.5-flash \
 	--set-secrets GITHUB_PRIVATE_KEY=github-app-private-key:latest,GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest,GEMINI_API_KEY=gemini-api-key:latest
 ```
 
-4. Copy the generated service URL. Your webhook URL is:
+After deploy, your webhook URL is:
 
 ```text
-https://YOUR-CLOUD-RUN-URL/webhook
+https://YOUR_CLOUD_RUN_URL/webhook
 ```
 
-5. Optional: map a custom domain like `dev-prreview.hikeapp.com` to the Cloud Run service, then use:
+## Deploy With Cloud Build
 
-```text
-https://dev-prreview.hikeapp.com/webhook
-```
+This repo also includes `cloudbuild.yaml` for a single Cloud Build-driven deployment.
 
-## One-Command Deploy With Cloud Build
-1. Make sure these secrets already exist in Secret Manager:
-- `github-app-private-key`
-- `github-webhook-secret`
-- `gemini-api-key`
-
-2. Run this from the repo root:
+Run:
 
 ```bash
 gcloud builds submit \
@@ -130,44 +207,49 @@ gcloud builds submit \
 	--substitutions=_SERVICE_NAME=ai-pr-reviewer,_REGION=us-central1,_GITHUB_APP_ID=YOUR_APP_ID,_MAX_PR_CHANGED_LINES=1200,_GITHUB_PRIVATE_KEY_SECRET=github-app-private-key,_GITHUB_WEBHOOK_SECRET_SECRET=github-webhook-secret,_GEMINI_API_KEY_SECRET=gemini-api-key
 ```
 
-3. After the build finishes, Cloud Build deploys the latest source directly to Cloud Run.
+Default substitutions currently defined in `cloudbuild.yaml`:
 
-4. Get the deployed URL:
+- `_SERVICE_NAME=ai-pr-reviewer`
+- `_REGION=us-central1`
+- `_MAX_PR_CHANGED_LINES=1200`
+- `_GITHUB_PRIVATE_KEY_SECRET=github-app-private-key`
+- `_GITHUB_WEBHOOK_SECRET_SECRET=github-webhook-secret`
+- `_GEMINI_API_KEY_SECRET=gemini-api-key`
 
-```bash
-gcloud run services describe ai-pr-reviewer \
-	--region us-central1 \
-	--format='value(status.url)'
-```
+## Docker Details
 
-5. Your webhook URL is that output plus `/webhook`.
+The repo includes a production Dockerfile that:
 
-## GitHub App Setup
-1. Create a GitHub App.
-2. Set the webhook URL to your Cloud Run `/webhook` endpoint.
-3. Set the webhook secret to match `GITHUB_WEBHOOK_SECRET`.
-4. Repository permissions:
-	 - Pull requests: Read and write
-	 - Contents: Read-only
-	 - Metadata: Read-only
-	 - Issues: Read and write
-5. Subscribe to the `Pull request` event.
-6. Generate a private key and store it as `GITHUB_PRIVATE_KEY`.
-7. Install the app on the target organization repositories.
+1. Uses `node:20-slim`
+2. Installs production dependencies with `npm ci --omit=dev`
+3. Copies the application source into `/app`
+4. Exposes port `8080`
+5. Starts the app with `npm start`
 
-## Behavior Notes
-- Findings are validated against changed lines before posting.
-- Reviews are batched per file to reduce malformed model output.
-- Large PRs are skipped using `MAX_PR_CHANGED_LINES`.
-- Inline comments are capped to reduce noise.
-- One summary comment is reused instead of posting duplicates.
+This avoids buildpack-specific issues and gives Cloud Run a predictable image build path.
 
-## Architecture Notes
-- The review engine lives in `scripts/review.js`.
-- The webhook server entrypoint is `server.js`.
-- The webhook handler verifies the GitHub signature before processing.
+## Operational Notes
 
-## Recommended Production Follow-Ups
-- Keep all sensitive runtime values in Secret Manager.
-- Add Cloud Logging metrics and alerting for webhook failures.
-- Add a queue if you expect long-running reviews or high PR volume.
+- The service acknowledges supported webhook events with HTTP `202` and processes the review asynchronously.
+- Invalid webhook signatures are rejected with HTTP `401`.
+- If Gemini returns malformed output or a batch fails, the service skips that batch and continues processing other files.
+- If GitHub transiently returns a socket or 5xx failure, the service retries before giving up.
+- The summary comment includes reviewed file count, inline comment count, and dropped finding count.
+
+## Recommended Production Setup
+
+- Store all secrets in Secret Manager, not in source control.
+- Grant the Cloud Run runtime service account access to Secret Manager.
+- Monitor Cloud Run logs for webhook failures and Gemini quota issues.
+- Start with selected repositories before enabling the app across the full organization.
+- Consider adding queueing if review volume grows and webhook traffic becomes bursty.
+
+## Quick Start Checklist
+
+1. Create the GitHub App.
+2. Generate the private key.
+3. Create the three secrets in Secret Manager.
+4. Deploy the service to Cloud Run.
+5. Copy the Cloud Run URL into the GitHub App webhook settings.
+6. Install the app on one test repository.
+7. Open a PR and confirm the bot posts inline comments and a summary.
