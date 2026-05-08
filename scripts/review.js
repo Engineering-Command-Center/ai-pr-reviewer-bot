@@ -6,6 +6,53 @@ const MAX_PATCH_CHARS = 12000;
 const MAX_COMMENTS = 20;
 const DEFAULT_MAX_PR_CHANGED_LINES = 1200;
 const DEFAULT_MODEL = 'gemini-2.5-flash';
+const GITHUB_API_MAX_ATTEMPTS = 3;
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function isRetryableGitHubError(error) {
+  if (!error) return false;
+
+  if (typeof error.status === 'number' && error.status >= 500) {
+    return true;
+  }
+
+  const causeCode = error.cause?.code;
+  if (causeCode === 'UND_ERR_SOCKET') {
+    return true;
+  }
+
+  const message = String(error.message || '').toLowerCase();
+  return message.includes('fetch failed') || message.includes('other side closed');
+}
+
+async function withGitHubRetry(operation, logger, label) {
+  let attempt = 0;
+  let lastError;
+
+  while (attempt < GITHUB_API_MAX_ATTEMPTS) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      attempt += 1;
+
+      if (attempt >= GITHUB_API_MAX_ATTEMPTS || !isRetryableGitHubError(error)) {
+        throw error;
+      }
+
+      const delayMs = 1000 * attempt;
+      logger.warn(`${label} failed on attempt ${attempt}/${GITHUB_API_MAX_ATTEMPTS}: ${error.message}. Retrying in ${delayMs}ms.`);
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError;
+}
 
 function getPositiveInt(value, defaultValue) {
   const parsed = Number(value);
@@ -203,7 +250,7 @@ async function postLineLevelReview({ octokit, owner, repo, pullNumber, pr, findi
     ].filter(Boolean).join('\n\n'),
   }));
 
-  await octokit.pulls.createReview({
+  await withGitHubRetry(() => octokit.pulls.createReview({
     owner,
     repo,
     pull_number: pullNumber,
@@ -211,7 +258,7 @@ async function postLineLevelReview({ octokit, owner, repo, pullNumber, pr, findi
     commit_id: pr.head.sha,
     comments,
     body: `AI advisory review posted inline (${comments.length} comment${comments.length === 1 ? '' : 's'}).`,
-  });
+  }), console, 'createReview');
 }
 
 function buildSummaryBody({ reviewedCount, validCount, droppedCount, note }) {
@@ -226,26 +273,26 @@ function buildSummaryBody({ reviewedCount, validCount, droppedCount, note }) {
 }
 
 async function upsertSummaryComment({ octokit, owner, repo, pullNumber, body }) {
-  const comments = await octokit.paginate(octokit.issues.listComments, {
+  const comments = await withGitHubRetry(() => octokit.paginate(octokit.issues.listComments, {
     owner,
     repo,
     issue_number: pullNumber,
     per_page: 100,
-  });
+  }), console, 'listComments');
 
   const existing = comments.find((comment) => typeof comment.body === 'string' && comment.body.includes(BOT_MARKER));
 
   if (existing) {
-    await octokit.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+    await withGitHubRetry(() => octokit.issues.updateComment({ owner, repo, comment_id: existing.id, body }), console, 'updateComment');
     return;
   }
 
-  await octokit.issues.createComment({
+  await withGitHubRetry(() => octokit.issues.createComment({
     owner,
     repo,
     issue_number: pullNumber,
     body,
-  });
+  }), console, 'createComment');
 }
 
 export async function reviewPullRequest({
@@ -268,11 +315,11 @@ export async function reviewPullRequest({
   const changedLineLimit = getPositiveInt(maxPrChangedLines, DEFAULT_MAX_PR_CHANGED_LINES);
 
   logger.info(`Fetching pull request metadata for ${owner}/${repo}#${pullNumber}...`);
-  const prResponse = await octokit.pulls.get({
+  const prResponse = await withGitHubRetry(() => octokit.pulls.get({
     owner,
     repo,
     pull_number: pullNumber,
-  });
+  }), logger, 'getPullRequest');
   const pr = prResponse.data;
 
   const totalChangedLines = Number(pr.additions || 0) + Number(pr.deletions || 0);
@@ -294,12 +341,12 @@ export async function reviewPullRequest({
   }
 
   logger.info('Fetching changed files...');
-  const allFiles = await octokit.paginate(octokit.pulls.listFiles, {
+  const allFiles = await withGitHubRetry(() => octokit.paginate(octokit.pulls.listFiles, {
     owner,
     repo,
     pull_number: pullNumber,
     per_page: 100,
-  });
+  }), logger, 'listPullRequestFiles');
 
   const reviewFilesInput = allFiles.filter(isReviewableFile).slice(0, MAX_FILES);
   const fileMap = new Map(
