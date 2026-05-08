@@ -1,5 +1,43 @@
 # AI PR Reviewer Bot
 
+## Workflow Architecture
+
+The following diagram and steps describe how the AI PR Reviewer Bot operates from the moment a pull request is opened to when review comments are posted:
+
+1. **Pull Request Event**: A developer opens, updates, or reopens a PR in any repository where the GitHub App is installed.
+2. **GitHub Webhook**: GitHub sends a `pull_request` event webhook to the Cloud Run service endpoint (`/webhook`).
+3. **Signature Verification**: The service verifies the webhook signature using the shared secret to ensure authenticity.
+4. **App Authentication**: The service authenticates as the GitHub App installation for the target repository using the private key and App ID.
+5. **PR Data Fetch**: The service fetches PR metadata and changed files using the GitHub API.
+6. **File Filtering**: Non-reviewable files (e.g., lockfiles, build outputs, large PRs) are skipped.
+7. **AI Review**: For each reviewable file, the service sends the diff/patch to the Gemini model (or other configured AI provider) for analysis.
+8. **Findings Validation**: The AI’s findings are validated to ensure comments only target changed lines in the PR.
+9. **Comment Posting**: The service posts inline review comments and a summary comment directly on the PR using the GitHub API.
+10. **Retries & Error Handling**: Transient errors (e.g., API failures, malformed AI output) are retried or skipped with logging.
+
+### Sequence Diagram
+
+```mermaid
+sequenceDiagram
+	participant Dev as Developer
+	participant GitHub as GitHub
+	participant CloudRun as Cloud Run Service
+	participant Gemini as Gemini AI
+
+	Dev->>GitHub: Open/Update PR
+	GitHub->>CloudRun: Send pull_request webhook
+	CloudRun->>CloudRun: Verify signature
+	CloudRun->>GitHub: Authenticate as App, fetch PR data
+	CloudRun->>CloudRun: Filter files
+	loop For each reviewable file
+		CloudRun->>Gemini: Send file diff for review
+		Gemini-->>CloudRun: Return findings
+		CloudRun->>CloudRun: Validate findings
+	end
+	CloudRun->>GitHub: Post inline comments & summary
+	CloudRun-->>Dev: PR updated with AI review
+```
+
 AI PR Reviewer Bot is a GitHub App webhook service that reviews pull requests with Google Gemini and posts advisory review comments directly on the PR.
 
 You deploy it once, install the GitHub App on one or more repositories in your organization, and it starts reviewing internal pull requests without adding workflow files to every repo.
