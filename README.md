@@ -14,7 +14,7 @@ This repo now runs as a GitHub App webhook service instead of a per-repo GitHub 
 - Node.js 20+
 - Express webhook server
 - GitHub App installation authentication
-- Gemini 2.0 Flash by default
+- Gemini 2.5 Flash by default
 
 ## Required Environment Variables
 - `GITHUB_APP_ID`
@@ -34,7 +34,7 @@ On Cloud Run, the recommended setup is:
 - `MAX_PR_CHANGED_LINES`
 	- Default: `1200`
 - `GEMINI_MODEL`
-	- Default: `gemini-2.0-flash`
+	- Default: `gemini-2.5-flash`
 
 ## Local Run
 1. Install dependencies.

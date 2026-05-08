@@ -5,7 +5,7 @@ const MAX_FILES = 40;
 const MAX_PATCH_CHARS = 12000;
 const MAX_COMMENTS = 20;
 const DEFAULT_MAX_PR_CHANGED_LINES = 1200;
-const DEFAULT_MODEL = 'gemini-2.0-flash';
+const DEFAULT_MODEL = 'gemini-2.5-flash';
 
 function getPositiveInt(value, defaultValue) {
   const parsed = Number(value);
