@@ -195,6 +195,81 @@ After deploy, your webhook URL is:
 https://YOUR_CLOUD_RUN_URL/webhook
 ```
 
+### Switching AI model provider
+
+The service is wired to Gemini by default. If you want to swap to a different provider such as Claude (Anthropic) or OpenAI, these are all the places you need to change:
+
+**1. Replace the SDK in `package.json`**
+
+Remove `@google/genai` and install the replacement.
+
+Claude example:
+```bash
+npm uninstall @google/genai
+npm install @anthropic-ai/sdk
+```
+
+OpenAI example:
+```bash
+npm uninstall @google/genai
+npm install openai
+```
+
+Then run `npm install` and commit the updated `package.json` and `package-lock.json`.
+
+**2. Rewrite the Gemini call in `scripts/review.js`**
+
+The entire AI interaction lives in the `generateReviewBatch` function. Replace:
+- the `import { GoogleGenAI } from '@google/genai'` import at the top
+- the `new GoogleGenAI({ apiKey })` instantiation in `reviewPullRequest`
+- the `genai.models.generateContent(...)` call inside `generateReviewBatch`
+
+The function must still return an object with a `findings` array matching this shape:
+```json
+{
+  "findings": [
+    { "path": "src/foo.js", "line": 12, "severity": "high", "title": "...", "comment": "...", "suggested_fix": "..." }
+  ]
+}
+```
+
+Claude example snippet:
+```js
+import Anthropic from '@anthropic-ai/sdk';
+// inside generateReviewBatch:
+const client = new Anthropic({ apiKey });
+const message = await client.messages.create({
+  model: 'claude-opus-4-5',
+  max_tokens: 4000,
+  messages: [{ role: 'user', content: prompt }],
+});
+const parsed = JSON.parse(message.content[0].text);
+```
+
+**3. Update Secret Manager**
+
+Create a new secret for the new API key and remove the Gemini one if no longer needed:
+
+```bash
+printf '%s' 'YOUR_NEW_API_KEY' | gcloud secrets create your-ai-api-key --data-file=- --replication-policy=automatic
+```
+
+**4. Redeploy with the new secret and env var names**
+
+```bash
+gcloud run deploy ai-pr-reviewer \
+  --source . \
+  --project YOUR_GCP_PROJECT_ID \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --set-env-vars GITHUB_APP_ID=YOUR_APP_ID,MAX_PR_CHANGED_LINES=1200 \
+  --set-secrets GITHUB_PRIVATE_KEY=github-app-private-key:latest,GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest,AI_API_KEY=your-ai-api-key:latest
+```
+
+Update the env var name read in `reviewPullRequest` in `scripts/review.js` to match (e.g. `process.env.AI_API_KEY`).
+
+**5. Update `cloudbuild.yaml` substitutions** if you use the Cloud Build path, replacing `_GEMINI_API_KEY_SECRET` with the name of your new secret.
+
 ## Deploy With Cloud Build
 
 This repo also includes `cloudbuild.yaml` for a single Cloud Build-driven deployment.
