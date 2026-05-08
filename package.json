@@ -2,12 +2,15 @@
   "name": "ai-pr-reviewer",
   "version": "1.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.52.0",
+    "@google/genai": "^1.0.1",
     "@octokit/auth-app": "^7.1.6",
     "@octokit/rest": "^22.0.0",
     "express": "^5.1.0"

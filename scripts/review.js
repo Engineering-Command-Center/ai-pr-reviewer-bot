@@ -1,11 +1,11 @@
-import Anthropic from '@anthropic-ai/sdk';
+import { GoogleGenAI } from '@google/genai';
 
 const BOT_MARKER = '<!-- ai-pr-reviewer-bot -->';
 const MAX_FILES = 40;
 const MAX_PATCH_CHARS = 12000;
 const MAX_COMMENTS = 20;
 const DEFAULT_MAX_PR_CHANGED_LINES = 1200;
-const DEFAULT_MODEL = 'claude-sonnet-4-20250514';
+const DEFAULT_MODEL = 'gemini-2.0-flash';
 
 function getPositiveInt(value, defaultValue) {
   const parsed = Number(value);
@@ -109,7 +109,7 @@ function extractJson(text) {
   throw new Error('Model did not return JSON payload');
 }
 
-async function reviewFiles({ anthropic, files, model, logger }) {
+async function reviewFiles({ genai, files, model, logger }) {
   if (files.length === 0) {
     return { findings: [] };
   }
@@ -121,17 +121,16 @@ async function reviewFiles({ anthropic, files, model, logger }) {
   for (const [index, batch] of batches.entries()) {
     const prompt = buildPrompt(batch);
     try {
-      const response = await anthropic.messages.create({
+      const response = await genai.models.generateContent({
         model,
-        max_tokens: 4000,
-        temperature: 0.1,
-        messages: [{ role: 'user', content: prompt }],
+        contents: prompt,
+        config: {
+          maxOutputTokens: 4000,
+          temperature: 0.1,
+        },
       });
 
-      const textBlocks = (response.content || [])
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text)
-        .join('\n');
+      const textBlocks = typeof response.text === 'string' ? response.text : '';
 
       const parsed = JSON.parse(extractJson(textBlocks));
       if (!parsed || !Array.isArray(parsed.findings)) {
@@ -254,18 +253,18 @@ export async function reviewPullRequest({
   owner,
   repo,
   pullNumber,
-  anthropicApiKey = process.env.ANTHROPIC_API_KEY,
+  geminiApiKey = process.env.GEMINI_API_KEY,
   maxPrChangedLines = process.env.MAX_PR_CHANGED_LINES,
-  model = process.env.ANTHROPIC_MODEL || DEFAULT_MODEL,
+  model = process.env.GEMINI_MODEL || DEFAULT_MODEL,
   logger = console,
 }) {
   if (!octokit) throw new Error('octokit is required');
   if (!owner) throw new Error('owner is required');
   if (!repo) throw new Error('repo is required');
   if (!Number.isInteger(pullNumber) || pullNumber < 1) throw new Error('pullNumber must be a positive integer');
-  if (!anthropicApiKey) throw new Error('ANTHROPIC_API_KEY is required');
+  if (!geminiApiKey) throw new Error('GEMINI_API_KEY is required');
 
-  const anthropic = new Anthropic({ apiKey: anthropicApiKey });
+  const genai = new GoogleGenAI({ apiKey: geminiApiKey });
   const changedLineLimit = getPositiveInt(maxPrChangedLines, DEFAULT_MAX_PR_CHANGED_LINES);
 
   logger.info(`Fetching pull request metadata for ${owner}/${repo}#${pullNumber}...`);
@@ -325,7 +324,7 @@ export async function reviewPullRequest({
   }
 
   logger.info(`Generating AI review for ${reviewFilesInput.length} file(s)...`);
-  const aiResult = await reviewFiles({ anthropic, files: reviewFilesInput, model, logger });
+  const aiResult = await reviewFiles({ genai, files: reviewFilesInput, model, logger });
   const { valid, dropped } = validateFindings(aiResult.findings, fileMap);
 
   logger.info(`Posting ${Math.min(valid.length, MAX_COMMENTS)} inline advisory comment(s)...`);

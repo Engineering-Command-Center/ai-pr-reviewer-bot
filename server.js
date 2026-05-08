@@ -15,7 +15,7 @@ function requireConfig() {
   if (!APP_ID) missing.push('GITHUB_APP_ID');
   if (!PRIVATE_KEY) missing.push('GITHUB_PRIVATE_KEY');
   if (!WEBHOOK_SECRET) missing.push('GITHUB_WEBHOOK_SECRET');
-  if (!process.env.ANTHROPIC_API_KEY) missing.push('ANTHROPIC_API_KEY');
+  if (!process.env.GEMINI_API_KEY) missing.push('GEMINI_API_KEY');
   if (missing.length > 0) {
     throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
   }

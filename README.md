@@ -5,7 +5,7 @@ This repo now runs as a GitHub App webhook service instead of a per-repo GitHub 
 ## What It Does
 - Receives `pull_request` webhooks from a GitHub App
 - Reviews internal PRs on `opened`, `synchronize`, and `reopened`
-- Uses Anthropic Claude to generate advisory review findings
+- Uses Google Gemini to generate advisory review findings
 - Posts inline review comments on changed lines only
 - Adds or updates one summary comment per PR
 - Skips fork PRs, generated files, lockfiles, and oversized PRs
@@ -14,27 +14,27 @@ This repo now runs as a GitHub App webhook service instead of a per-repo GitHub 
 - Node.js 20+
 - Express webhook server
 - GitHub App installation authentication
-- Claude Sonnet 4 by default
+- Gemini 2.0 Flash by default
 
 ## Required Environment Variables
 - `GITHUB_APP_ID`
 - `GITHUB_PRIVATE_KEY`
 - `GITHUB_WEBHOOK_SECRET`
-- `ANTHROPIC_API_KEY`
+- `GEMINI_API_KEY`
 
 On Cloud Run, the recommended setup is:
 - `GITHUB_APP_ID` as a normal environment variable
 - `GITHUB_PRIVATE_KEY` from Secret Manager
 - `GITHUB_WEBHOOK_SECRET` from Secret Manager
-- `ANTHROPIC_API_KEY` from Secret Manager
+- `GEMINI_API_KEY` from Secret Manager
 
 ## Optional Environment Variables
 - `PORT`
 	- Default: `8080`
 - `MAX_PR_CHANGED_LINES`
 	- Default: `1200`
-- `ANTHROPIC_MODEL`
-	- Default: `claude-sonnet-4-20250514`
+- `GEMINI_MODEL`
+	- Default: `gemini-2.0-flash`
 
 ## Local Run
 1. Install dependencies.
@@ -49,7 +49,7 @@ npm install
 export GITHUB_APP_ID="123456"
 export GITHUB_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
 export GITHUB_WEBHOOK_SECRET="replace-me"
-export ANTHROPIC_API_KEY="replace-me"
+export GEMINI_API_KEY="replace-me"
 ```
 
 3. Start the webhook server.
@@ -83,14 +83,14 @@ gcloud secrets create github-app-private-key --replication-policy=automatic
 gcloud secrets versions add github-app-private-key --data-file=/path/to/your-private-key.pem
 
 printf '%s' 'YOUR_GITHUB_WEBHOOK_SECRET' | gcloud secrets create github-webhook-secret --data-file=- --replication-policy=automatic
-printf '%s' 'YOUR_ANTHROPIC_API_KEY' | gcloud secrets create anthropic-api-key --data-file=- --replication-policy=automatic
+printf '%s' 'YOUR_GEMINI_API_KEY' | gcloud secrets create gemini-api-key --data-file=- --replication-policy=automatic
 ```
 
-If the webhook secret or Anthropic secret already exists, add a new version instead:
+If the webhook secret or Gemini secret already exists, add a new version instead:
 
 ```bash
 printf '%s' 'YOUR_GITHUB_WEBHOOK_SECRET' | gcloud secrets versions add github-webhook-secret --data-file=-
-printf '%s' 'YOUR_ANTHROPIC_API_KEY' | gcloud secrets versions add anthropic-api-key --data-file=-
+printf '%s' 'YOUR_GEMINI_API_KEY' | gcloud secrets versions add gemini-api-key --data-file=-
 ```
 
 3. Deploy from source.
@@ -101,7 +101,7 @@ gcloud run deploy ai-pr-reviewer \
 	--region us-central1 \
 	--allow-unauthenticated \
 	--set-env-vars GITHUB_APP_ID=YOUR_APP_ID,MAX_PR_CHANGED_LINES=1200 \
-	--set-secrets GITHUB_PRIVATE_KEY=github-app-private-key:latest,GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest,ANTHROPIC_API_KEY=anthropic-api-key:latest
+	--set-secrets GITHUB_PRIVATE_KEY=github-app-private-key:latest,GITHUB_WEBHOOK_SECRET=github-webhook-secret:latest,GEMINI_API_KEY=gemini-api-key:latest
 ```
 
 4. Copy the generated service URL. Your webhook URL is:
@@ -120,14 +120,14 @@ https://dev-prreview.hikeapp.com/webhook
 1. Make sure these secrets already exist in Secret Manager:
 - `github-app-private-key`
 - `github-webhook-secret`
-- `anthropic-api-key`
+- `gemini-api-key`
 
 2. Run this from the repo root:
 
 ```bash
 gcloud builds submit \
 	--config cloudbuild.yaml \
-	--substitutions=_SERVICE_NAME=ai-pr-reviewer,_REGION=us-central1,_GITHUB_APP_ID=YOUR_APP_ID,_MAX_PR_CHANGED_LINES=1200,_GITHUB_PRIVATE_KEY_SECRET=github-app-private-key,_GITHUB_WEBHOOK_SECRET_SECRET=github-webhook-secret,_ANTHROPIC_API_KEY_SECRET=anthropic-api-key
+	--substitutions=_SERVICE_NAME=ai-pr-reviewer,_REGION=us-central1,_GITHUB_APP_ID=YOUR_APP_ID,_MAX_PR_CHANGED_LINES=1200,_GITHUB_PRIVATE_KEY_SECRET=github-app-private-key,_GITHUB_WEBHOOK_SECRET_SECRET=github-webhook-secret,_GEMINI_API_KEY_SECRET=gemini-api-key
 ```
 
 3. After the build finishes, Cloud Build deploys the latest source directly to Cloud Run.

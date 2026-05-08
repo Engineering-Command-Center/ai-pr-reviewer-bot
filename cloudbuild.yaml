@@ -10,7 +10,7 @@ steps:
           --project "$PROJECT_ID" \
           --allow-unauthenticated \
           --set-env-vars "GITHUB_APP_ID=${_GITHUB_APP_ID},MAX_PR_CHANGED_LINES=${_MAX_PR_CHANGED_LINES}" \
-          --set-secrets "GITHUB_PRIVATE_KEY=${_GITHUB_PRIVATE_KEY_SECRET}:latest,GITHUB_WEBHOOK_SECRET=${_GITHUB_WEBHOOK_SECRET_SECRET}:latest,ANTHROPIC_API_KEY=${_ANTHROPIC_API_KEY_SECRET}:latest"
+          --set-secrets "GITHUB_PRIVATE_KEY=${_GITHUB_PRIVATE_KEY_SECRET}:latest,GITHUB_WEBHOOK_SECRET=${_GITHUB_WEBHOOK_SECRET_SECRET}:latest,GEMINI_API_KEY=${_GEMINI_API_KEY_SECRET}:latest"
 
 substitutions:
   _SERVICE_NAME: ai-pr-reviewer
@@ -19,7 +19,7 @@ substitutions:
   _MAX_PR_CHANGED_LINES: '1200'
   _GITHUB_PRIVATE_KEY_SECRET: github-app-private-key
   _GITHUB_WEBHOOK_SECRET_SECRET: github-webhook-secret
-  _ANTHROPIC_API_KEY_SECRET: anthropic-api-key
+  _GEMINI_API_KEY_SECRET: gemini-api-key
 
 options:
   logging: CLOUD_LOGGING_ONLY
